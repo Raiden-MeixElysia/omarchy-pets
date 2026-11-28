@@ -12,6 +12,9 @@ from . import VERSION
 
 DEFAULT_BASE = "https://omarchy-pets.com"
 MAX_DOWNLOAD = 8 * 1024 * 1024
+MAX_JSON = 1024 * 1024
+MAX_ERROR = 64 * 1024
+CHUNK = 64 * 1024
 
 
 class ApiError(Exception):
@@ -122,8 +125,43 @@ def delete_credentials():
         return False
 
 
-def request(method, path, body=None, headers=None, token=None, timeout=60):
-    """One HTTP exchange: (status, bytes, headers). Network failures raise NetworkError."""
+def read_capped(stream, headers, limit, url):
+    """At most limit bytes; a larger Content-Length is refused unread."""
+    declared = headers.get("Content-Length")
+    if declared is not None:
+        try:
+            size = int(declared)
+        except ValueError:
+            raise ServerError(f"{url} sent a Content-Length that is not a number") from None
+        if size < 0 or size > limit:
+            raise ServerError(f"{url} announced {size} bytes, more than the {limit} allowed")
+    parts = []
+    total = 0
+    while True:
+        part = stream.read(min(CHUNK, limit + 1 - total))
+        if not part:
+            return b"".join(parts)
+        total += len(part)
+        if total > limit:
+            raise ServerError(f"{url} sent more than {limit} bytes")
+        parts.append(part)
+
+
+class CappedRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib drains redirect bodies unbounded; drain them capped first."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        read_capped(fp, headers, MAX_ERROR, req.full_url)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+OPENER = urllib.request.build_opener(CappedRedirects)
+
+
+def request(method, path, body=None, headers=None, token=None, timeout=60, limit=MAX_JSON):
+    """One HTTP exchange: (status, bytes, headers). Bodies over limit raise ServerError."""
     url = path if path.startswith("http") else api_base() + path
     req = urllib.request.Request(url, data=body, method=method)
     req.add_header("User-Agent", f"omarchy-pets/{VERSION}")
@@ -132,11 +170,11 @@ def request(method, path, body=None, headers=None, token=None, timeout=60):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return response.status, response.read(), dict(response.headers)
+        with OPENER.open(req, timeout=timeout) as response:
+            return response.status, read_capped(response, response.headers, limit, url), dict(response.headers)
     except urllib.error.HTTPError as error:
         try:
-            return error.code, error.read(), dict(error.headers)
+            return error.code, read_capped(error, error.headers, min(limit, MAX_ERROR), url), dict(error.headers)
         except (http.client.HTTPException, OSError) as failure:
             raise NetworkError(f"{url} answered {error.code} but the body was cut short: {failure}") from None
     except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError) as error:
@@ -158,11 +196,9 @@ def api_json(method, path, payload=None, token=None):
 
 
 def download(path, token=None):
-    status, raw, _ = request("GET", path, token=token, headers={"Accept": "*/*"})
+    status, raw, _ = request("GET", path, token=token, headers={"Accept": "*/*"}, limit=MAX_DOWNLOAD)
     if status >= 400:
         raise ApiError(status, f"download failed with {status}")
-    if len(raw) > MAX_DOWNLOAD:
-        raise ApiError(status, "the download is larger than 8 MiB")
     return raw
 
 
